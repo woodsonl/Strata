@@ -5,6 +5,8 @@
 //
 // 1. The sibling JSON nests its fields under "loop_config" (the published ckpt_final.json does): they are read, and
 //    a core range or coda length that would drop stored weights is refused.
+// 2. "t_max": null leaves the per-pass slots unclamped (at T = 4, pass 1 folds rem_delta row 2); a numeric t_max in a
+//    flat file still clamps; pass / rem slot tables of different shapes are refused.
 #include "strata/kernels/loop_adapter.hpp"
 
 #include <cuda_runtime.h>
@@ -124,12 +126,47 @@ int main() {
         return ok;
     };
     const sk::LoopAdapter& la = sk::loop_adapter();
+    // Pass 1 of 4 has p_idx 0, rem_idx 2: does its folded B carry b * (1 + pass_delta[0] + rem_delta[rem]) * alpha / r?
+    auto folds_rem = [&](int rem) {
+        const sk::LoopLoraPair* lora = la.lora(1, 1, sk::LoopTarget::kMoeGate);
+        if (lora == nullptr) return false;
+        std::vector<float> b_eff((size_t) out_dim * lr);
+        ck(cudaMemcpy(b_eff.data(), lora->b_eff, b_eff.size() * 4, cudaMemcpyDeviceToHost), "read b_eff");
+        const T& tb = ts[lp + ".lora_b"];
+        const T& pd = ts[lp + ".pass_delta"];
+        const T& rd = ts[lp + ".rem_delta"];
+        for (int o = 0; o < out_dim; ++o) {
+            for (int r = 0; r < lr; ++r) {
+                const float gate = 1.0f + pd.data[(size_t) r] + rd.data[(size_t) rem * lr + r];
+                const float want = tb.data[(size_t) o * lr + r] * (gate * (alpha / (float) lr));
+                if (std::fabs(b_eff[(size_t) o * lr + r] - want) > 1e-5f * (1.0f + std::fabs(want))) return false;
+            }
+        }
+        return true;
+    };
+
+    // 2b. A flat file with t_max 3 (max slot 1): pass 1's rem_idx 2 clamps to row 1.
+    if (!load(ts, "{\"core_start\": 1, \"core_end\": 3, \"lora_alpha\": 8.0, \"t_max\": 3}")) {
+        std::fprintf(stderr, "loop_adapter_test: FAIL: flat load: %s\n", err.c_str());
+        return 1;
+    }
+    expect(la.core_start == 1 && la.core_end == 3, "core range read from a flat file");
+    expect(folds_rem(1), "t_max 3 clamps pass 1 of 4 to rem_delta row 1");
+
+    // 2c. A rem table with fewer rows than its pass table is refused, not read past its end.
+    {
+        std::map<std::string, T> bad = ts;
+        bad[lp + ".rem_delta"] = rnd({2, lr}, 0.5f);
+        expect(!load(bad, "{\"loop_config\": {\"core_start\": 1, \"core_end\": 3, \"t_max\": null}}"),
+               "pass_delta [7, r] with rem_delta [2, r] is refused");
+    }
+
     // 1. A nested core range or coda length shorter than the checkpoint's is refused (it would drop trained weights).
     expect(!load(ts, "{\"loop_config\": {\"core_start\": 1, \"core_end\": 2}}"), "core [1, 2) with 2 core steps is refused");
     expect(!load(ts, "{\"loop_config\": {\"core_start\": 1, \"core_end\": 3, \"coda_lora_layers\": 0}}"),
            "coda_lora_layers 0 with a stored coda.0 LoRA is refused");
 
-    // 1. The nested JSON is read.
+    // 1. The nested JSON is read.  2a. Its "t_max": null leaves the slots unclamped.
     if (!load(ts, "{\"loop_config\": {\"core_start\": 1, \"core_end\": 3, \"coda_lora_layers\": 1, \"lora_alpha\": 8.0, "
                   "\"t_max\": null, \"mode\": \"gated_workspace\"}}")) {
         std::fprintf(stderr, "loop_adapter_test: FAIL: load: %s\n", err.c_str());
@@ -137,6 +174,7 @@ int main() {
     }
     expect(la.core_start == 1 && la.core_end == 3, "core range read from loop_config");
     expect(la.lora_alpha == alpha, "lora_alpha read from loop_config");
+    expect(folds_rem(2), "pass 1 of 4 folds rem_delta row 2 (t_max null: no slot clamp)");
 
     if (g_fail == 0) std::printf("loop_adapter_test: OK (%s)\n", summary.c_str());
     return g_fail == 0 ? 0 : 1;
