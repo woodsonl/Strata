@@ -7,10 +7,14 @@
 //    a core range or coda length that would drop stored weights is refused.
 // 2. "t_max": null leaves the per-pass slots unclamped (at T = 4, pass 1 folds rem_delta row 2); a numeric t_max in a
 //    flat file still clamps; pass / rem slot tables of different shapes are refused.
+// 3. A row's LoRA, entry and mixer output is bitwise the same at every verify window width (1 .. kVerifyLongT), and
+//    the cuBLAS path past it computes the same products.
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -176,6 +180,65 @@ int main() {
     expect(la.lora_alpha == alpha, "lora_alpha read from loop_config");
     expect(folds_rem(2), "pass 1 of 4 folds rem_delta row 2 (t_max null: no slot clamp)");
 
-    if (g_fail == 0) std::printf("loop_adapter_test: OK (%s)\n", summary.c_str());
+    // 3. Every row of a window of n rows, bitwise the same as that row alone, for n = 1 .. kVerifyLongT; a chunk past
+    // kVerifyLongT (cuBLAS) matches within FP32 rounding.
+    const int max_n = sk::kVerifyLongT, big_n = sk::kVerifyLongT + 8;
+    cudaStream_t cs;
+    ck(cudaStreamCreate(&cs), "stream");
+    std::vector<float> h_x((size_t) big_n * hc_dim), h_m((size_t) big_n * hc_dim);
+    for (float& v : h_x) v = u(rng);
+    for (float& v : h_m) v = u(rng);
+    float *x = nullptr, *m = nullptr, *y = nullptr;
+    const size_t bytes = (size_t) big_n * hc_dim * 4;
+    ck(cudaMalloc(&x, bytes), "x");
+    ck(cudaMalloc(&m, bytes), "m");
+    ck(cudaMalloc(&y, bytes), "y");
+    ck(cudaMemcpy(x, h_x.data(), bytes, cudaMemcpyHostToDevice), "x up");
+    ck(cudaMemcpy(m, h_m.data(), bytes, cudaMemcpyHostToDevice), "m up");
+    const char* names[3] = {"LoRA", "workspace entry", "cross-pass mixer"};
+    const int width[3] = {out_dim, (int) hc_dim, (int) hc_dim};
+    for (int prod = 0; prod < 3; ++prod) {
+        auto run = [&](int row0, int n, std::vector<float>& out) {
+            ck(cudaMemsetAsync(y, 0, bytes, cs), "y zero");
+            const float* xr = x + (size_t) row0 * hc_dim;
+            const float* mr_ = m + (size_t) row0 * hc_dim;
+            if (prod == 0) sk::loop_lora_add(xr, (int) hc_dim, y, out_dim, 1, 1, sk::LoopTarget::kMoeGate, n, cs);
+            if (prod == 1) sk::loop_workspace_entry(xr, mr_, y, 0, n, cs);
+            if (prod == 2) sk::loop_cross_pass_mixer(xr, mr_, y, 0, 0, n, cs);
+            out.resize((size_t) n * width[prod]);
+            ck(cudaMemcpyAsync(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost, cs), "y down");
+            ck(cudaStreamSynchronize(cs), "sync");
+        };
+        std::vector<std::vector<float>> alone((size_t) big_n);
+        for (int i = 0; i < big_n; ++i) run(i, 1, alone[(size_t) i]);
+        int bad_n = 0;
+        std::vector<float> win;
+        for (int n = 2; n <= max_n && bad_n == 0; ++n) {
+            run(0, n, win);
+            for (int i = 0; i < n; ++i) {
+                if (std::memcmp(win.data() + (size_t) i * width[prod], alone[(size_t) i].data(), (size_t) width[prod] * 4) != 0) {
+                    bad_n = n;
+                    break;
+                }
+            }
+        }
+        if (bad_n != 0) {
+            std::fprintf(stderr, "loop_adapter_test: FAIL: %s: a %d-row window differs from its rows alone\n", names[prod], bad_n);
+            ++g_fail;
+        }
+        run(0, big_n, win);
+        double worst = 0.0;
+        for (int i = 0; i < big_n; ++i) {
+            for (int k = 0; k < width[prod]; ++k) {
+                const float a = alone[(size_t) i][(size_t) k], b = win[(size_t) i * width[prod] + k];
+                worst = std::max(worst, (double) std::fabs(a - b) / (1.0 + std::fabs(a)));
+            }
+        }
+        if (worst > 1e-4) {
+            std::fprintf(stderr, "loop_adapter_test: FAIL: %s: a %d-row chunk is off by %.3g from its rows alone\n", names[prod], big_n, worst);
+            ++g_fail;
+        }
+    }
+    if (g_fail == 0) std::printf("loop_adapter_test: OK (%s; windows 1..%d, chunk %d)\n", summary.c_str(), max_n, big_n);
     return g_fail == 0 ? 0 : 1;
 }
